@@ -17,9 +17,11 @@ also switch the current GL context on the platform thread underneath Dart.
   GLES3 EGL context per `initOpenGL`, and delivers frames through an
   `FlPixelBufferTexture`. `makeCurrent` and `flutterAngleLinuxCapture` are
   exported for Dart FFI.
-- `lib/desktop/angle.dart`, `Platform.isLinux` branches only: Dart creates the
-  colour texture, re-attaches it on resize, reads the frame back in
-  `updateTexture`, and frees it in `deleteTexture`.
+- `lib/desktop/angle.dart`, `Platform.isLinux` branches only: Dart renders into
+  a 4x multisampled framebuffer, resolves it into a texture and reads that back
+  in `updateTexture`; both are rebuilt on resize and freed in `deleteTexture`.
+- `lib/desktop/wrapper.dart`: on Linux, the program info log is decoded as
+  text and a blank one is no longer reported as a shader error.
 
 ## App-side requirement
 

@@ -422,7 +422,12 @@ class FlutterAngle {
     Pointer<Uint32> depthBuffer = calloc();
     _rawOpenGl.glGenRenderbuffers(1, depthBuffer.cast());
     _rawOpenGl.glBindRenderbuffer(GL_RENDERBUFFER, depthBuffer.value);
-    _rawOpenGl.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+    if(Platform.isLinux){
+      _rawOpenGl.glRenderbufferStorageMultisample(GL_RENDERBUFFER, _linuxSamples, GL_DEPTH24_STENCIL8, width, height);
+    }
+    else{
+      _rawOpenGl.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+    }
     _rawOpenGl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthBuffer.value);
     _rawOpenGl.glBindRenderbuffer(GL_RENDERBUFFER, 0);
 
@@ -437,10 +442,73 @@ class FlutterAngle {
     return value;
   }
 
-  // Linux: the frame is rendered into this texture, then read back and handed
-  // to Flutter as pixels (see flutterAngleLinuxCapture in the Linux plugin).
+  // Linux: reads the bound framebuffer back and hands it to Flutter as pixels
+  // (see flutterAngleLinuxCapture in the Linux plugin).
   late final int Function(int, int, int) _linuxCapture = DynamicLibrary.process()
       .lookupFunction<Int64 Function(Int64, Int64, Int64), int Function(int, int, int)>('flutterAngleLinuxCapture');
+
+  // Samples of the Linux render target; resolved before the readback.
+  static const int _linuxSamples = 4;
+  // textureId -> [framebuffer, colour texture] the frame is resolved into.
+  final Map<int, List<int>> _linuxResolve = {};
+
+  int _createLinuxColorBuffer(int width, int height) {
+    final Pointer<Uint32> id = calloc();
+    _rawOpenGl.glGenRenderbuffers(1, id.cast());
+    final int value = id.value;
+    calloc.free(id);
+    _rawOpenGl.glBindRenderbuffer(GL_RENDERBUFFER, value);
+    _rawOpenGl.glRenderbufferStorageMultisample(GL_RENDERBUFFER, _linuxSamples, GL_RGBA8, width, height);
+    _rawOpenGl.glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    return value;
+  }
+
+  void _deleteLinuxColorBuffer(int id) {
+    if (id == 0) return;
+    final Pointer<Uint32> ptr = calloc();
+    ptr.value = id;
+    _rawOpenGl.glDeleteRenderbuffers(1, ptr);
+    calloc.free(ptr);
+  }
+
+  // Leaves the resolve framebuffer bound.
+  void _createLinuxResolve(int textureId, int width, int height) {
+    final Pointer<Uint32> fbo = calloc();
+    _rawOpenGl.glGenFramebuffers(1, fbo);
+    final int fboId = fbo.value;
+    calloc.free(fbo);
+    final int color = _createLinuxColorTexture(width, height);
+    _rawOpenGl.glBindFramebuffer(GL_FRAMEBUFFER, fboId);
+    _rawOpenGl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+    _linuxResolve[textureId] = [fboId, color];
+  }
+
+  void _deleteLinuxResolve(int textureId) {
+    final resolve = _linuxResolve.remove(textureId);
+    if (resolve == null) return;
+    _deleteLinuxColorTexture(resolve[1]);
+    final Pointer<Uint32> fbo = calloc();
+    fbo.value = resolve[0];
+    _rawOpenGl.glDeleteFramebuffers(1, fbo);
+    calloc.free(fbo);
+  }
+
+  // Resolves the multisampled frame and hands its pixels to Flutter.
+  void _linuxResolveAndCapture(FlutterAngleTexture texture) {
+    final resolve = _linuxResolve[texture.textureId];
+    if (resolve == null) return;
+    final int width = (texture.options.width*texture.options.dpr).toInt();
+    final int height = (texture.options.height*texture.options.dpr).toInt();
+    // A scissor would clip the blit; restore it for the renderer's state cache.
+    final bool scissor = _rawOpenGl.glIsEnabled(GL_SCISSOR_TEST) != 0;
+    if (scissor) _rawOpenGl.glDisable(GL_SCISSOR_TEST);
+    _rawOpenGl.glBindFramebuffer(GL_READ_FRAMEBUFFER, texture.fboId);
+    _rawOpenGl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve[0]);
+    _rawOpenGl.glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (scissor) _rawOpenGl.glEnable(GL_SCISSOR_TEST);
+    _rawOpenGl.glBindFramebuffer(GL_FRAMEBUFFER, resolve[0]);
+    _linuxCapture(texture.textureId, width, height);
+  }
 
   int _createLinuxColorTexture(int width, int height) {
     final Pointer<Uint32> id = calloc();
@@ -475,7 +543,12 @@ class FlutterAngle {
   }
   void _resizeDepthRenderbuffer(int depthRenderbuffer, int newWidth, int newHeight) {
     _rawOpenGl.glBindRenderbuffer(GL_RENDERBUFFER, depthRenderbuffer);
-    _rawOpenGl.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, newWidth, newHeight);
+    if(Platform.isLinux){
+      _rawOpenGl.glRenderbufferStorageMultisample(GL_RENDERBUFFER, _linuxSamples, GL_DEPTH24_STENCIL8, newWidth, newHeight);
+    }
+    else{
+      _rawOpenGl.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, newWidth, newHeight);
+    }
     _rawOpenGl.glBindRenderbuffer(GL_RENDERBUFFER, 0);
   }
   
@@ -572,6 +645,7 @@ class FlutterAngle {
     else{
       if(Platform.isLinux){
         _libEGL!.makeCurrent(_baseAppContext);
+        _createLinuxResolve(result['textureId']! as int, width, height);
       }
       Pointer<Uint32> fbo = calloc();
       _rawOpenGl.glGenFramebuffers(1, fbo);
@@ -579,8 +653,7 @@ class FlutterAngle {
 
       late final int rbo;
       if(Platform.isLinux){
-        rbo = _createLinuxColorTexture(width, height);
-        _isRBO = false;
+        rbo = _createLinuxColorBuffer(width, height);
       }
       else{
         rbo = (result['openglTexture'] as int?) ?? (result['rbo'] as int?) ?? 0;
@@ -638,9 +711,11 @@ class FlutterAngle {
     }
     else if(Platform.isLinux){
       _libEGL!.makeCurrent(_baseAppContext);
+      _deleteLinuxResolve(texture.textureId);
+      _createLinuxResolve(texture.textureId, width, height);
       _rawOpenGl.glBindFramebuffer(GL_FRAMEBUFFER, texture.fboId);
-      _deleteLinuxColorTexture(texture.rboId);
-      final int rbo = _createLinuxColorTexture(width, height);
+      _deleteLinuxColorBuffer(texture.rboId);
+      final int rbo = _createLinuxColorBuffer(width, height);
       _initRenderbuffer(rbo);
       _resizeDepthRenderbuffer(texture.depth, width, height);
       texture.rboId = rbo;
@@ -684,12 +759,7 @@ class FlutterAngle {
     }
     else{
       if(Platform.isLinux){
-        _rawOpenGl.glBindFramebuffer(GL_FRAMEBUFFER, texture.fboId);
-        _linuxCapture(
-          texture.textureId,
-          (texture.options.width*texture.options.dpr).toInt(),
-          (texture.options.height*texture.options.dpr).toInt(),
-        );
+        _linuxResolveAndCapture(texture);
       }
       _rawOpenGl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
       if(Platform.isIOS){
@@ -740,7 +810,8 @@ class FlutterAngle {
       calloc.free(depth);
 
       if(Platform.isLinux){
-        _deleteLinuxColorTexture(texture.rboId);
+        _deleteLinuxColorBuffer(texture.rboId);
+        _deleteLinuxResolve(texture.textureId);
       }
     }
 
