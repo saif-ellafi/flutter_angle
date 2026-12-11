@@ -437,6 +437,31 @@ class FlutterAngle {
     return value;
   }
 
+  // Linux: the frame is rendered into this texture, then read back and handed
+  // to Flutter as pixels (see flutterAngleLinuxCapture in the Linux plugin).
+  late final int Function(int, int, int) _linuxCapture = DynamicLibrary.process()
+      .lookupFunction<Int64 Function(Int64, Int64, Int64), int Function(int, int, int)>('flutterAngleLinuxCapture');
+
+  int _createLinuxColorTexture(int width, int height) {
+    final Pointer<Uint32> id = calloc();
+    _rawOpenGl.glGenTextures(1, id);
+    final int value = id.value;
+    calloc.free(id);
+    _rawOpenGl.glBindTexture(GL_TEXTURE_2D, value);
+    _rawOpenGl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    _rawOpenGl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    _rawOpenGl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    return value;
+  }
+
+  void _deleteLinuxColorTexture(int id) {
+    if (id == 0) return;
+    final Pointer<Uint32> ptr = calloc();
+    ptr.value = id;
+    _rawOpenGl.glDeleteTextures(1, ptr);
+    calloc.free(ptr);
+  }
+
   void _initRenderbuffer(int rboId) {
     if (!_isRBO) {
       _rawOpenGl.glBindTexture(GL_TEXTURE_2D, rboId);
@@ -545,13 +570,23 @@ class FlutterAngle {
       return newTexture;
     }
     else{
+      if(Platform.isLinux){
+        _libEGL!.makeCurrent(_baseAppContext);
+      }
       Pointer<Uint32> fbo = calloc();
       _rawOpenGl.glGenFramebuffers(1, fbo);
       _rawOpenGl.glBindFramebuffer(GL_FRAMEBUFFER, fbo.value);
 
-      final int rbo = (result['openglTexture'] as int?) ?? (result['rbo'] as int?) ?? 0;
-      if(result['openglTexture'] != null){
+      late final int rbo;
+      if(Platform.isLinux){
+        rbo = _createLinuxColorTexture(width, height);
         _isRBO = false;
+      }
+      else{
+        rbo = (result['openglTexture'] as int?) ?? (result['rbo'] as int?) ?? 0;
+        if(result['openglTexture'] != null){
+          _isRBO = false;
+        }
       }
 
       final value = _createFBOTexture(rbo, width, height);
@@ -601,6 +636,16 @@ class FlutterAngle {
       texture.surfaceId = Platform.isWindows?_createEGLSurfaceFromD3DSurface(surfacePtr, width, height) :_createEGLSurfaceFromIOSurface(surfacePtr, width, height);
       _libEGL!.eglMakeCurrent(_display, texture.surfaceId!, texture.surfaceId!, _baseAppContext);
     }
+    else if(Platform.isLinux){
+      _libEGL!.makeCurrent(_baseAppContext);
+      _rawOpenGl.glBindFramebuffer(GL_FRAMEBUFFER, texture.fboId);
+      _deleteLinuxColorTexture(texture.rboId);
+      final int rbo = _createLinuxColorTexture(width, height);
+      _initRenderbuffer(rbo);
+      _resizeDepthRenderbuffer(texture.depth, width, height);
+      texture.rboId = rbo;
+      _rawOpenGl.glViewport(0, 0, width, height);
+    }
     else if(result != null){
       final int rbo = (result['openglTexture'] as int?) ?? (result['rbo'] as int?) ?? 0;
       _initRenderbuffer(rbo);
@@ -638,6 +683,14 @@ class FlutterAngle {
       _libEGL!.eglSwapBuffers(_display, texture.surfaceId!);
     }
     else{
+      if(Platform.isLinux){
+        _rawOpenGl.glBindFramebuffer(GL_FRAMEBUFFER, texture.fboId);
+        _linuxCapture(
+          texture.textureId,
+          (texture.options.width*texture.options.dpr).toInt(),
+          (texture.options.height*texture.options.dpr).toInt(),
+        );
+      }
       _rawOpenGl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
       if(Platform.isIOS){
         _rawOpenGl.glFlush();
@@ -685,6 +738,10 @@ class FlutterAngle {
       depth.value = texture.depth;
       _rawOpenGl.glDeleteRenderbuffers(1, depth);
       calloc.free(depth);
+
+      if(Platform.isLinux){
+        _deleteLinuxColorTexture(texture.rboId);
+      }
     }
 
     if(releaseAll) await _channel.invokeMethod('deleteTexture',{"textureId": texture.textureId});
